@@ -812,7 +812,8 @@
     "elev": {"type": ["list", "dict"], "optional": true, "doc": "OSRM; elev: the map's profile (routing.resample, dem.sample)"},
     "legs": {"type": "list", "optional": true, "doc": "with via: [[dist_m, dur_s], ...] per leg"},
     "steps": {"type": "list", "optional": true, "doc": "OSRM maneuvers (routing.parse; the API's gpsRoute().steps)"},
-    "avoided": {"type": "bool", "optional": true, "doc": "with avoid: true Valhalla's route without motorways, false it has none (the normal route), absent: not reached"}
+    "avoided": {"type": "bool", "optional": true, "doc": "with avoid: true Valhalla's route without motorways, false it has none (the normal route), absent: not reached"},
+    "detail": {"type": "num", "optional": true, "doc": "a route too long for routing.MAX_POINTS at full detail: m from its start its points stay at full detail (routing.detailed); gps.lua plans again before then"}
    }
   },
   "route_download": {

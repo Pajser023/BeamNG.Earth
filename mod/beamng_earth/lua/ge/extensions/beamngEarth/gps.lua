@@ -33,6 +33,13 @@ M.VIA_M = 250           -- the arrows' path is pinned to the route by a waypoint
 M.VIA_TURN_COS = math.cos(math.rad(30)) -- also pin both sides of sharper planned bends between distance-based pins
 M.OFF_ROUTE_M = 120     -- farther from the route: planned again ...
 M.REROUTE_S = 20        -- ... at most this often
+-- A route too long to send at full detail (server routing.detailed, its route_result's "detail"): its points stay on the
+-- road for route.detail m from its start, past that they cut across bends by up to a few hundred metres (a 10,000 km
+-- route's line coarse everywhere put the arrows in the fields beside a gently curving road and held autodrive, nothing
+-- of it within ON_GRAPH_M of the road). Planned again from where the car is REFINE_M before it reaches the end of that
+-- stretch (M.refine), at most every REFINE_RETRY_S while the request fails.
+M.REFINE_M = 30000
+M.REFINE_RETRY_S = 60
 -- Driving back along the route (turned round on the same road: never OFF_ROUTE_M off it, GitHub #623): the route's
 -- remaining distance grown by BACKTRACK_M over the least it was since the plan, moving faster than BACKTRACK_MPS:
 -- planned again from where the car is, the way it now drives.
@@ -1387,6 +1394,15 @@ function M.backtracking(least, remaining, speed)
   return remaining - least > M.BACKTRACK_M and speed > M.BACKTRACK_MPS, least
 end
 
+-- Plan the route again before the car leaves its full-detail stretch? detail: the route's full-detail metres from its
+-- start (nil: all of it), s: the car's distance along the route. REFINE_M before the stretch ends (half of it, for a
+-- stretch shorter than twice that). Pure.
+function M.refine(detail, s)
+  detail = tonumber(detail)
+  if not detail or detail <= 0 or not s then return false end
+  return s >= math.max(detail - M.REFINE_M, detail / 2)
+end
+
 -- A message or an API event, fired after this check (flushEvents): a listener may set or clear the GPS then without
 -- pulling the state from under the check, and what it set stays (tq257, Codex r250b P2 #4).
 local events = {}
@@ -1431,7 +1447,7 @@ local function step(anchor, player)
       if r.points and #r.points >= 2 and (tonumber(r.dist) or 0) >= 1 then
         routeVersion = routeVersion + 1
         route = { points = r.points, dist = r.dist, dur = r.dur, version = routeVersion, elev = r.elev, legs = r.legs,
-        avoided = r.avoided, steps = r.steps }
+        avoided = r.avoided, steps = r.steps, detail = tonumber(r.detail) }
         routeError, enu, routedTo, leastRemaining, routeFails = nil, nil, nil, nil, 0
         progress, progressS = 1, nil       -- (the car's place on the old route is not one on this one)
         autoForce = true
@@ -1512,6 +1528,11 @@ local function step(anchor, player)
     end
     if route.dist and route.dist > 0 and route.dur then info.eta = route.dur * remaining / route.dist end
     if off > M.OFF_ROUTE_M and not pendingId and now - lastRequest > M.REROUTE_S then requestRoute(player) end
+    -- near the end of a long route's full-detail stretch: planned again from here, the next stretch in full detail
+    if M.refine(route.detail, progressS) and not pendingId and now - lastRequest > M.REFINE_RETRY_S then
+      M.refines = (M.refines or 0) + 1
+      requestRoute(player)
+    end
     local tg
     if auto then
       local differentRoadLoaded

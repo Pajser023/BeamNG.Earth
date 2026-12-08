@@ -484,6 +484,46 @@ do
   G.CHECK_S, G.REROUTE_S = check, reroute
   beamngEarth_core, getPlayerVehicle = savedCore, savedGet
 end
+-- A long route's full-detail stretch (server routing.detailed, "detail"): planned again REFINE_M before its end (a 10,464
+-- km route's line coarse everywhere ran beside the road, the arrows in the fields and autodrive held, 2026-12-05).
+do
+  T.check(not G.refine(nil, 1e9) and not G.refine(0, 10) and not G.refine(150000, nil), 'no stretch, no position: no')
+  T.check(not G.refine(150000, 119999) and G.refine(150000, 120000), 'REFINE_M before the end of the stretch')
+  T.check(not G.refine(40000, 19999) and G.refine(40000, 20000), 'a short stretch: half of it')
+  local savedCore, savedGet = rawget(_G, 'beamngEarth_core'), rawget(_G, 'getPlayerVehicle')
+  local check, refineM, retry = G.CHECK_S, G.REFINE_M, G.REFINE_RETRY_S
+  G.CHECK_S, G.REFINE_M, G.REFINE_RETRY_S = 0, 2000, -1
+  local answer, sent = nil, {}
+  beamngEarth_core = {
+    requestRoute = function(id, la0, lo0) sent[#sent + 1] = { id = id, lat = la0, lon = lo0 } return true end,
+    takeRoute = function() local r = answer; answer = nil return r end,
+  }
+  getPlayerVehicle = function() return nil end
+  local anchor = { geodeticToEnu = function(_, lat, lon) return lon * 1000, lat * 1000, 0 end }
+  local player = { x = 0, y = 0, lat = 0, lon = 0 }
+  G.setDestination(0, 10, 'Far east')
+  G.update(anchor, player)
+  T.check(#sent == 1, 'the route asked for')
+  answer = { points = { { 0, 0 }, { 0, 10 } }, dist = 10000, dur = 600, detail = 6000 }
+  G.update(anchor, player)
+  T.check(G.route() and #sent == 1, 'a long route taken, no new request at its start')
+  player.x, player.lon = 3900, 3.9
+  G.update(anchor, player)
+  T.check(#sent == 1, 'before the stretch\'s end less REFINE_M: none')
+  player.x, player.lon = 4100, 4.1
+  G.update(anchor, player)
+  T.check(#sent == 2 and sent[2].lon == 4.1, 'past it: planned again from where the car is')
+  local before = G.route().version
+  answer = { points = { { 0, 4.1 }, { 0, 10 } }, dist = 5900, dur = 354 }
+  G.update(anchor, player)
+  T.check(G.route().version > before and G.status().remaining < 6000, 'the new route taken, the car at its start')
+  player.x, player.lon = 9000, 9
+  G.update(anchor, player)
+  T.check(#sent == 2, 'a route at full detail all the way: no more re-plans')
+  G.clear()
+  G.CHECK_S, G.REFINE_M, G.REFINE_RETRY_S = check, refineM, retry
+  beamngEarth_core, getPlayerVehicle = savedCore, savedGet
+end
 -- At speed the arrows are the route's line, its heights from rays onto the ground loaded then: a bridge deck that
 -- arrives later lifts them at the next check, not after another LINE_REBUILD_M (codex-speedlod, 130 mph).
 do
