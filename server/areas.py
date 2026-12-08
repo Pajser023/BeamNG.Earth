@@ -95,7 +95,13 @@ CELL_S = 3.0                # a cell's layers built from the downloads
 RAW_PER_CELL = 1.2e6        # the sources' blocks kept on disk per new cell (mapdata/raw: range reads, ~30 cells
                             # measured 2026-10-28)
 ROUTE_HALF_M = (200.0, 5000.0)  # a route's half width (m): at least, at most
-ROUTE_MAX_POINTS = 20000
+# A route's corridor has no size limit (a box keeps MAX_KM2, and MAX_WORLD_KM2 for its world): a whole road trip may be
+# saved however long it takes or however much disk it needs (2026-12-05: a 10,464 km route, "download the entire thing
+# no matter how long it takes or the file size"). Each host's daily share (netfetch PREDOWNLOAD_SHARE) still applies:
+# a long route waits for the next day, the estimate's "days". What still bounds it: the disk (_disk_room, with no cache
+# cap) or the cache's cap (PIN_SHARE). Its points are the route at full detail (earthd route_full: routing.parse's
+# full_points, ~100k for 10,000 km; the GPS's own copy is coarse past its first 150 km and would miss the road).
+ROUTE_MAX_POINTS = 2_000_000
 ROUTE_PREVIEW_POINTS = 400  # the route drawn on the map (the 'areas' message): at most this many of its points
 WORLD_Z = 17                # the road geotiles' zoom (geotiles.Z)
 WORLD_TILE_BYTES = 0.78e6   # a road geotile's content in the revisit cache (mean of 482, Baltimore 2026-10-29)
@@ -178,7 +184,7 @@ def check_box(s, w, n, e):
 
 def check_route(lats, lons, half):
     """(lats, lons, half) as lists and a float, or ValueError: 2 .. ROUTE_MAX_POINTS points on the map, a half width
-    in ROUTE_HALF_M, a corridor of at most MAX_KM2."""
+    in ROUTE_HALF_M. Any corridor size (ROUTE_MAX_POINTS's note)."""
     try:
         lats = [float(v) for v in lats]
         lons = [float(v) for v in lons]
@@ -194,10 +200,6 @@ def check_route(lats, lons, half):
         raise ValueError("that route is not on the map")
     if not (math.isfinite(half) and ROUTE_HALF_M[0] <= half <= ROUTE_HALF_M[1]):
         raise ValueError(f"the width each side must be {ROUTE_HALF_M[0]:.0f} .. {ROUTE_HALF_M[1]:.0f} m")
-    km2 = fast._ef.corridor_size(lats, lons, half)[1]
-    if km2 > MAX_KM2:
-        raise ValueError(f"too large: {km2 / 2.59:,.0f} square miles; at most {MAX_KM2 / 2.59:,.0f} (a narrower "
-                         "width, or a shorter route)")
     return lats, lons, half
 
 
@@ -208,6 +210,36 @@ def route_bounds(route):
     dlon = half / (111_195.0 * max(0.01, dmath.cos(math.radians(max(abs(min(lats)), abs(max(lats)))))))
     return (max(-85.0, min(lats) - dlat), max(-180.0, min(lons) - dlon), min(85.0, max(lats) + dlat),
             min(180.0, max(lons) + dlon))
+
+
+TRIP_MAX_STOPS = 11         # a saved route's trip: its stops and destination (gps.lua MAX_VIA + 1)
+TRIP_NAME_MAX = 60
+
+
+def check_trip(trip):
+    """A saved route's trip as stored and sent ({"start": [lat, lon], "stops": [[lat, lon, name], ...]}: where it
+    starts, its stops in order and the destination last; the in-game map's "Start" and "Drive" on a pre-cached route,
+    and the trip planner's, tripplanner.py), or None when there is none or it is not one."""
+    if not isinstance(trip, dict):
+        return None
+
+    def place(p, named):
+        if not isinstance(p, (list, tuple)) or len(p) < 2:
+            raise ValueError("not a place")
+        lat, lon = float(p[0]), float(p[1])
+        if not (math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            raise ValueError("not a place")
+        out = [round(lat, 6), round(lon, 6)]
+        if named:
+            out.append(str(p[2])[:TRIP_NAME_MAX] if len(p) > 2 and isinstance(p[2], str) else "")
+        return out
+    try:
+        stops = trip.get("stops")
+        if not isinstance(stops, (list, tuple)) or not 1 <= len(stops) <= TRIP_MAX_STOPS:
+            return None
+        return {"start": place(trip.get("start"), False), "stops": [place(p, True) for p in stops]}
+    except (TypeError, ValueError):
+        return None
 
 
 def preview(route):
@@ -306,11 +338,16 @@ def plan_steps(tiles, hm_zooms, img_zoom, layers):
         for x, y in tiles(z, DEM_RING if z == min(DEM_ZOOMS_FAR) else 0):
             if z in DEM_ZOOMS_FAR or hm_zooms(x >> (z - 6), y >> (z - 6)) == z:
                 out.append(("dem", z, x, y))
+    zoom_at = img_zoom if callable(img_zoom) else (lambda x, y: img_zoom)     # (a route: its square's own, tile_lat)
     for step in IMG_STEPS:
-        zw = img_zoom - step
         for x, y in tiles(IMG_PARENT_Z, 0):
-            out.append(("img", IMG_PARENT_Z, x, y, zw))
+            out.append(("img", IMG_PARENT_Z, x, y, zoom_at(x, y) - step))
     return out
+
+
+def tile_lat(z, x, y):
+    """The latitude of web mercator tile (z, x, y)'s centre."""
+    return math.degrees(dmath.atan(dmath.sinh(math.pi * (1 - 2 * (y + 0.5) / 2 ** z))))
 
 
 class Areas:
@@ -363,7 +400,8 @@ class Areas:
                                    "retry_at": 0.0, "mode": a.get("mode") if a.get("mode") in MODES else DEFAULT_MODE,
                                    "failedPasses": int(a.get("failedPasses", 0)),
                                    "unavailable": int(a.get("unavailable", 0)),
-                                   "valid": str(a.get("valid", "")), "why": str(a.get("why", ""))[:120]})
+                                   "valid": str(a.get("valid", "")), "why": str(a.get("why", ""))[:120],
+                                   "trip": check_trip(a.get("trip")) if route is not None else None})
             except (KeyError, TypeError, ValueError):
                 continue
         self.next_id = max([int(doc.get("next", 1))] + [int(a["id"][1:]) + 1 for a in self.areas
@@ -378,8 +416,8 @@ class Areas:
         doc = {"v": STORE_VERSION, "next": self.next_id,
                "areas": [{k: a[k] for k in ("id", "name", "s", "w", "n", "e", "created", "paused", "complete", "total",
                                             "diskBytes", "mode", "route", "failedPasses", "unavailable", "valid",
-                                            "why")
-                          if k in a and (k != "route" or a[k] is not None)}
+                                            "why", "trip")
+                          if k in a and (k not in ("route", "trip") or a[k] is not None)}
                          for a in self.areas]}
         try:
             os.makedirs(self.dir, exist_ok=True)
@@ -463,16 +501,19 @@ class Areas:
             src = getattr(md, "bdtopo", None)
             parts["bdtopo"] = os.path.basename(src.dir) if src is not None and getattr(src, "dir", None) else None
         box = (a["s"], a["w"], a["n"], a["e"])
-        tiles = route_tiles(a["route"]) if a.get("route") else box_tiles(box)
+        on_route = bool(a.get("route"))
+        tiles = route_tiles(a["route"]) if on_route else box_tiles(box)
         try:
-            hm = self._hm_zooms(box, strict=True)
+            hm = self._hm_zooms(box, strict=True, route=on_route)
             if hm is None:
                 return None
             parts["dem_release"] = demmod.pinned_release()
             parts["dem"] = [hm(x, y) for x, y in tiles(6, 0)]
             im = self.s.imagery
-            parts["img"] = ([[s.name for s in im.chain], self._img_zoom(box)] if im is not None
-                            and hasattr(im, "chain") else None)
+            iz = self._img_zoom(box, route=on_route)
+            if callable(iz):        # (a route: each square's own zoom, as its plan)
+                iz = [iz(x, y) for x, y in tiles(IMG_PARENT_Z, 0)]
+            parts["img"] = ([[s.name for s in im.chain], iz] if im is not None and hasattr(im, "chain") else None)
         except Exception as e:      # (an input that cannot be read now: not decided)
             log.debug("areas: %s stamp: %s: %s", a.get("id"), type(e).__name__, e)
             return None
@@ -515,9 +556,10 @@ class Areas:
         return not left
 
     # --- the plan and its estimate ----------------------------------------------------------------------
-    def _hm_zooms(self, box, strict=False):
+    def _hm_zooms(self, box, strict=False, route=False):
         """x6, y6 -> the near terrain's DEM zoom there (earthd.new_anchor's, capped where Mapterhorn has less).
-        strict: None when the DEM has a file list to read and it cannot be had now (validity: not decided)."""
+        strict: None when the DEM has a file list to read and it cannot be had now (validity: not decided). route: the
+        zoom for each z6 tile's own latitude (a long route spans latitudes; a box takes its centre's, as before)."""
         import dem as demmod
         lat = (box[0] + box[2]) / 2
         hm = demmod.zoom_for(lat, 1.25, demmod.FINE_ZOOM)
@@ -531,11 +573,16 @@ class Areas:
 
         def zoom(x6, y6):
             cap = cov.get((x6, y6), demmod.GLOBAL_ZOOM) if cov is not None else demmod.GLOBAL_ZOOM
-            return max(demmod.GLOBAL_ZOOM, min(hm, cap))
+            near = demmod.zoom_for(tile_lat(6, x6, y6), 1.25, demmod.FINE_ZOOM) if route else hm
+            return max(demmod.GLOBAL_ZOOM, min(near, cap))
         return zoom
 
-    def _img_zoom(self, box):
+    def _img_zoom(self, box, route=False):
+        """The imagery zoom the blocks render at (zoom_for at IMG_TEXEL_M): a box's centre's, or for a route a function
+        of each IMG_PARENT_Z square, its own latitude's (plan_steps)."""
         import imagery as imagerymod
+        if route:
+            return lambda x, y: imagerymod.zoom_for(tile_lat(IMG_PARENT_Z, x, y), IMG_TEXEL_M)
         return imagerymod.zoom_for((box[0] + box[2]) / 2, IMG_TEXEL_M)
 
     def phase_steps(self, phase, box, route=None):
@@ -547,7 +594,8 @@ class Areas:
             dec = ([("dec", decisions.BLOCK_Z, x, y) for x, y in tiles(decisions.BLOCK_Z, 0)]
                    if decisions.enabled() and self.s.mapdata is not None and getattr(self.s, "grading", False)
                    else [])
-            return dec + plan_steps(tiles, self._hm_zooms(box), self._img_zoom(box),
+            on_route = route is not None
+            return dec + plan_steps(tiles, self._hm_zooms(box, route=on_route), self._img_zoom(box, route=on_route),
                                     area_layers() if self.s.mapdata is not None else ()) + self._optional_steps(tiles)
         if phase == "world":
             # the road heights' lidar first: a road build waits only seconds for it (roadz.gap_answers) and a cell it
@@ -643,8 +691,7 @@ class Areas:
             return {"ok": False, "error": str(err)}
         route = {"lat": lats, "lon": lons, "half": half}
         length, km2 = fast._ef.corridor_size(lats, lons, half)
-        if "world" in MODES[mode] and km2 > MAX_WORLD_KM2:
-            return {"ok": False, "error": world_too_big(km2)}
+        # (no MAX_WORLD_KM2 for a route: ROUTE_MAX_POINTS's note; its world is rebuilt after an update, as a box's)
         out = self._estimate(self.steps(route_bounds(route), mode, route), km2)
         out["km"] = round(length / 1000.0, 2)
         return out
@@ -753,8 +800,9 @@ class Areas:
             return False, str(err)
         return self._fast_after(self._add(box, None, self.plan(*box, mode=mode), name, mode), fast)
 
-    def add_route(self, lats, lons, half, name="", mode=DEFAULT_MODE, fast=False):
-        """A new saved route (its corridor: half m each side; fast: in fast mode). (True, area id) or (False, why)."""
+    def add_route(self, lats, lons, half, name="", mode=DEFAULT_MODE, fast=False, trip=None):
+        """A new saved route (its corridor: half m each side; fast: in fast mode; trip: where it starts and its stops,
+        check_trip). (True, area id) or (False, why)."""
         try:
             lats, lons, half = check_route(lats, lons, half)
             mode = check_mode(mode, self.s)
@@ -762,14 +810,14 @@ class Areas:
             return False, str(err)
         route = {"lat": lats, "lon": lons, "half": half}
         return self._fast_after(self._add(route_bounds(route), route, self.plan_route(lats, lons, half, mode), name,
-                                          mode), fast)
+                                          mode, check_trip(trip)), fast)
 
     def _fast_after(self, res, fast):
         if fast and res[0]:
             self.command(res[1], "fast")
         return res
 
-    def _add(self, box, route, est, name, mode=DEFAULT_MODE):
+    def _add(self, box, route, est, name, mode=DEFAULT_MODE, trip=None):
         if not est.get("ok"):
             return False, est.get("error") or "no estimate"
         short = self._disk_room(est.get("diskBytes", 0))
@@ -780,7 +828,8 @@ class Areas:
             pinned = self.pinned_bytes or sum(a["diskBytes"] for a in self.areas)
             if cap and pinned + est.get("diskBytes", 0) > PIN_SHARE * cap:
                 return False, (f"not enough room: the saved areas would hold {(pinned + est['diskBytes']) / 1e9:.1f} GB "
-                               f"of the {cap / 1e9:.0f} GB cache (raise Download cache size in the settings)")
+                               f"of the {cap / 1e9:.0f} GB cache (raise Download cache size in the settings, or set it "
+                               "to 0: no limit but the disk)")
             aid = f"a{self.next_id}"
             self.next_id += 1
             label = str(name or "").strip()[:NAME_MAX] or f"{'Route' if route else 'Area'} {aid[1:]}"
@@ -788,7 +837,7 @@ class Areas:
                                "e": box[3],
                                "created": time.time(), "paused": False, "complete": False, "total": est.get("items", 0),
                                "diskBytes": est.get("diskBytes", 0), "done": 0, "state": "queued", "msg": "",
-                               "retry_at": 0.0, "mode": mode})
+                               "retry_at": 0.0, "mode": mode, "trip": trip if route else None})
             self._save()
         self.pin_at = -1e18
         self.wake.set()
@@ -884,7 +933,8 @@ class Areas:
                 return a["msg"]
             out = {"areas": [dict({k: a[k] for k in ("id", "name", "s", "w", "n", "e", "state", "done", "total",
                                                      "mode")}, msg=note(a),
-                                  **({"route": self._preview(a), "half": a["route"]["half"]} if a["route"] else {}))
+                                  **({"route": self._preview(a), "half": a["route"]["half"]} if a["route"] else {}),
+                                  **({"trip": a["trip"]} if a.get("trip") else {}))
                              for a in self.areas]}
         if self.pinned_bytes is not None:
             out["pinnedBytes"] = int(self.pinned_bytes)

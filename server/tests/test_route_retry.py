@@ -153,7 +153,7 @@ class RouteRetryTest(unittest.TestCase):
         c, sent = connection()
         asyncio.run(earthd.Connection.route(c, dict(self.MSG)))
         ver = c.route_points_ver
-        c.s.areas = types.SimpleNamespace(add_route=lambda *a: (True, {"id": "r1"}))
+        c.s.areas = types.SimpleNamespace(add_route=lambda *a, **k: (True, {"id": "r1"}))
         c.s.areas_message = lambda res: {"type": "areas", "result": res}
         c._area_route = lambda msg: earthd.Connection._area_route(c, msg)
         asyncio.run(earthd.Connection.route(c, dict(self.MSG, id=3, lat1=63.3, lon1=-19.0)))   # (the next stop's leg)
@@ -167,7 +167,7 @@ class RouteRetryTest(unittest.TestCase):
         self.answers(self.PLANNED)
 
         def ready(c):
-            c.s.areas = types.SimpleNamespace(add_route=lambda *a: (True, {"id": "r1"}),
+            c.s.areas = types.SimpleNamespace(add_route=lambda *a, **k: (True, {"id": "r1"}),
                                               plan_route=lambda *a: {"ok": True, "km2": 1.0})
             c.s.areas_message = lambda res: {"type": "areas", "result": res}
             c._area_route = lambda msg: earthd.Connection._area_route(c, msg)
@@ -187,6 +187,78 @@ class RouteRetryTest(unittest.TestCase):
         asyncio.run(earthd.Connection.area_add(b, {"id": 10, "route": "current", "half": 500,
                                                     "routeVer": sent_b[-2]["routeVer"]}))
         self.assertEqual(sent_b[-1]["result"]["ok"], True, "the new connection's estimate: saved")
+
+    def test_a_long_routes_copies_stay_on_the_server(self):
+        # routing.parse's long route: the mod gets the capped points; the server keeps its denser copy (prediction,
+        # prefetch) and the whole line at full detail (Pre-cache route: a 10,464 km trip, 2026-12-05)
+        mod = [[38.7, -9.4], [40.0, 2.0]]
+        server = [[38.7, -9.4], [39.0, -5.0], [40.0, 2.0]]
+        full = [[38.7, -9.4], [38.8, -8.0], [39.0, -5.0], [39.5, -1.0], [40.0, 2.0]]
+        self.answers({"points": mod, "dist": 1e7, "dur": 4e5, "detail": 150000.0, "server_points": server,
+                      "full_points": full})
+        c, sent = connection()
+        asyncio.run(earthd.Connection.route(c, dict(self.MSG)))
+        self.assertEqual(sent[0]["points"], mod)
+        self.assertEqual(sent[0]["detail"], 150000.0)
+        self.assertNotIn("server_points", sent[0])
+        self.assertNotIn("full_points", sent[0])
+        self.assertEqual((c.route_points, c.route_full), (server, full))
+        self.assertEqual(c.route_trip, {"start": mod[0], "stops": [[self.MSG["lat1"], self.MSG["lon1"], ""]]},
+                         "the trip a pre-cache of it keeps (the in-game map's Start / Drive)")
+        lats, lons = earthd.Connection._area_route(c, {"route": "current"})
+        self.assertEqual((lats, lons), ([p[0] for p in full], [p[1] for p in full]))
+        # a failed plan toward a new destination drops both (the mod draws no route)
+        self.answers(netfetch.FetchFailed("HTTP 500"))
+        asyncio.run(earthd.Connection.route(c, dict(self.MSG, lat1=50.0)))
+        self.assertEqual((c.route_points, c.route_full, c.route_trip), ([], None, None))
+        # a short route: no full copy, Pre-cache takes its points
+        self.answers({"points": mod, "dist": 1e5, "dur": 4e3})
+        asyncio.run(earthd.Connection.route(c, dict(self.MSG)))
+        self.assertIsNone(c.route_full)
+        self.assertEqual(earthd.Connection._area_route(c, {"route": "current"})[0], [p[0] for p in mod])
+
+
+    def test_a_long_routes_refresh_continues_along_it(self):
+        # the GPS's refresh before its full-detail stretch ends: same destination, the car on the route -> the rest
+        # of it cut from the line kept here, no router request (2026-12-05: autodrive and the simplified part)
+        full = [[63.77 + 0.001 * i, -18.09 + 0.01 * i] for i in range(200)]
+        steps = [{"type": "depart", "offset": 0.0, "leg": 1}, {"type": "turn", "offset": 50000.0, "leg": 1},
+                 {"type": "arrive", "offset": 99000.0, "leg": 1}]
+        dest = {"lat1": full[-1][0], "lon1": full[-1][1]}
+        calls = self.answers({"points": full[::20], "dist": 1e5, "dur": 4e3, "detail": 5000.0,
+                              "server_points": full[::5], "full_points": full, "steps": steps})
+        c, sent = connection()
+        asyncio.run(earthd.Connection.route(c, dict(self.MSG, **dest)))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(c.route_cont.id, 2)
+        # the map's view of it: its line inside the box, at full detail, with its distances
+        asyncio.run(earthd.Connection.route_detail(c, {"id": 9, "route": 2, "s": 63.80, "w": -18.0,
+                                                       "n": 64.0, "e": -16.0, "mpp": 1.0}))
+        v = sent[-1]
+        self.assertEqual((v["type"], v["id"], v["route"]), ("route_detail_result", 9, 2))
+        self.assertTrue(v["pieces"] and all(len(p[0]) == 3 for p in v["pieces"]))
+        self.assertGreater(v["length"], 0)
+        asyncio.run(earthd.Connection.route_detail(c, {"id": 10, "route": 1, "s": 63.80, "w": -18.0,
+                                                       "n": 64.0, "e": -16.0, "mpp": 1.0}))
+        self.assertEqual(sent[-1]["pieces"], [], "an older route's view: none")
+        # the car at point 100 (half way): continued, not planned
+        asyncio.run(earthd.Connection.route(c, dict(self.MSG, id=3, lat0=full[100][0], lon0=full[100][1], **dest)))
+        self.assertEqual(len(calls), 1, "no router request")
+        r = sent[-1]
+        self.assertEqual(r["id"], 3)
+        self.assertNotIn("error", r)
+        self.assertAlmostEqual(r["points"][0][0], full[100][0], places=5)
+        self.assertEqual(r["points"][-1], full[-1])
+        self.assertAlmostEqual(r["dist"], 1e5 * 99 / 199, delta=200)
+        self.assertEqual([st["type"] for st in r["steps"]], ["arrive"], "the steps still ahead")
+        self.assertLess(r["steps"][0]["offset"], 99000.0 - 40000.0)
+        self.assertNotIn("detail", r, "the rest fits at full detail: no more refreshes")
+        self.assertIsNone(c.route_cont)
+        # a car off the line, or another destination: the router asked
+        asyncio.run(earthd.Connection.route(c, dict(self.MSG, id=4, lat0=60.0, lon0=-20.0, **dest)))
+        self.assertEqual(len(calls), 2, "off the line: planned")
+        asyncio.run(earthd.Connection.route(c, dict(self.MSG, id=5, lat0=full[150][0], lon0=full[150][1])))
+        self.assertEqual(len(calls), 3, "another destination: planned")
 
 
 if __name__ == "__main__":

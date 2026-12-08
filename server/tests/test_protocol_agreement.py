@@ -173,6 +173,7 @@ EXERCISED_ELSEWHERE = {"debug_map_result",  # test_cliff_debuglayers exercises s
                        "addons", "addon_detail", "addon_status",     # the Add-ons page: only when it asks (online;
                        "addon_apply", "addon_added",                 # test_addons, test_addons.lua)
                        "geocode_result", "route_result",             # only when the map / GPS asks
+                       "route_detail_result",                        # only when the map views a long route (test_route_retry)
                        "stations_result",                            # only when the station finder asks
                        "cache_map_result",                           # only when the map's cache view asks
                        "area_plan_result", "areas",                  # saved areas: a Server with a Cache (test_areas)

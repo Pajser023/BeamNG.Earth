@@ -306,5 +306,9 @@ def build_parser(spec, home=None, parser_class=argparse.ArgumentParser):
                     help="size cap of the download cache in GB (0 = unlimited; default: the last cap set on the "
                          f"mod's settings page, else {spec.default_cap_gb:g}); least recently used files go, "
                          "never what this session used within the hour, the gravity model or netstats/")
+    ap.add_argument("--trip-planner", type=int, default=None, metavar="PORT",
+                    help="also serve the trip planner on http://127.0.0.1:PORT/ and open it in the browser: pick a "
+                         "route on a world map and download it ahead, without the game (tripplanner.py; the app: "
+                         "--no-game -- --trip-planner 47620)")
     ap.add_argument("-v", "--verbose", action="store_true")
     return ap

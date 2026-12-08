@@ -1386,6 +1386,25 @@ function M.uiGpsRoute()
   return require('beamngEarth/gps').route()
 end
 
+-- The map's view of a long GPS route at full detail (core.requestRouteDetail; server routing.Continuation.view): ask
+-- (routeId: gps.route().id, the view's s, w, n, e and metres per pixel -> { id } or { error }) and poll (id -> nil while
+-- waiting, else { route, pieces = {{{lat, lon, s}...}...}, length }).
+local routeDetailSeq = 0
+function M.uiGpsRouteDetail(routeId, s, w, n, e, mpp)
+  routeDetailSeq = routeDetailSeq + 1
+  local core = rawget(_G, 'beamngEarth_core')
+  if not (core and core.requestRouteDetail) then return { error = 'not connected' } end
+  if not core.requestRouteDetail(routeDetailSeq, tonumber(routeId), tonumber(s), tonumber(w), tonumber(n), tonumber(e),
+                                 tonumber(mpp)) then
+    return { error = 'not connected' }
+  end
+  return { id = routeDetailSeq }
+end
+function M.uiGpsRouteDetailTake(id)
+  local core = rawget(_G, 'beamngEarth_core')
+  return core and core.takeRouteDetail and core.takeRouteDetail(tonumber(id)) or nil
+end
+
 -- The world map's power plant layer (server powerplants.py): ask (lat, lon, rKm -> { id } or { error }) and poll (id ->
 -- nil while waiting, else { items = {{id, lat, lon, name, fuel, mw, closed, closedYear, km}...}, error }).
 local plantAskId = 0

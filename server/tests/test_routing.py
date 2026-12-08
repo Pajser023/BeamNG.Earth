@@ -3,6 +3,7 @@ import sys
 import copy
 import gzip
 import json
+import math
 import threading
 import unittest
 import numpy as np
@@ -254,6 +255,133 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(got["steps"][0]["type"], "future maneuver")
         self.assertEqual(got["steps"][0]["offset"], 30)
         self.assertEqual(len(got["points"]), 2)
+
+
+def _winding(n, step_m=250.0, lat0=45.0, seed=1):
+    """n (lat, lon) of a road wandering east, a vertex every step_m (seeded: the same road every run)."""
+    rng = np.random.default_rng(seed)
+    m = 111320.0
+    h, x, y, out = 0.0, 0.0, 0.0, []
+    for turn in rng.normal(0.0, 0.08, n):
+        out.append((lat0 + y / m, 7.0 + x / (m * math.cos(math.radians(lat0)))))
+        h = 0.97 * h + turn                 # (the heading wanders, staying roughly east)
+        x, y = x + step_m * math.cos(h), y + step_m * math.sin(h)
+    return out
+
+
+def _haversine_m(points):
+    r, s = 6371008.8, 0.0
+    for (la0, lo0), (la1, lo1) in zip(points, points[1:]):
+        a = math.sin(math.radians(la1 - la0) / 2) ** 2 + math.cos(math.radians(la0)) * math.cos(math.radians(la1)) \
+            * math.sin(math.radians(lo1 - lo0) / 2) ** 2
+        s += 2 * r * math.asin(math.sqrt(a))
+    return s
+
+
+class LongRouteDetailTest(unittest.TestCase):
+    """A route too long for MAX_POINTS at full detail: only its far part coarser (a 10,464 km route's line was coarse
+    right in front of the car, the GPS's arrows across the fields beside the road and autodrive held, 2026-12-05)."""
+
+    def test_a_route_that_fits_stays_as_it_is(self):
+        pts = _winding(100)
+        got, detail = routing.detailed(pts)
+        self.assertIs(got, pts)
+        self.assertIsNone(detail)
+
+    def test_the_first_detail_m_kept_the_rest_coarser(self):
+        pts = routing.simplify(_winding(12000))     # (~3,000 km, still over MAX_POINTS at full detail)
+        self.assertGreater(len(pts), routing.MAX_POINTS)
+        got, detail = routing.detailed(pts)
+        self.assertLessEqual(len(got), routing.MAX_POINTS)
+        cut, head_m = routing._cut(pts, routing.DETAIL_M)
+        self.assertEqual(got[:cut + 1], pts[:cut + 1], "no point of the first DETAIL_M dropped")
+        self.assertEqual(detail, head_m)
+        self.assertGreaterEqual(detail, routing.DETAIL_M)
+        self.assertAlmostEqual(_haversine_m(pts[:cut + 1]) / head_m, 1.0, delta=0.005)
+        self.assertLess(len(got), len(pts), "the far part coarser")
+        self.assertEqual(got[-1], pts[-1], "the line still ends at the destination")
+
+    def test_a_dense_route_keeps_a_shorter_stretch(self):
+        pts = routing.simplify(_winding(12000))
+        got, detail = routing.detailed(pts, routing.DETAIL_M, 400)
+        self.assertLessEqual(len(got), 400)
+        self.assertLess(detail, routing.DETAIL_M)
+        self.assertGreaterEqual(detail, routing.DETAIL_MIN_M)
+
+    def test_parse_sends_the_detail_and_keeps_a_denser_copy_for_the_server(self):
+        raw = _winding(12000)
+        data = {"code": "Ok", "routes": [{"distance": 3.0e6, "duration": 1e5,
+                                          "geometry": {"coordinates": [[lo, la] for la, lo in raw]}}]}
+        r = routing.parse(data)
+        self.assertLessEqual(len(r["points"]), routing.MAX_POINTS)
+        self.assertGreaterEqual(r["detail"], routing.DETAIL_M)
+        sp = r["server_points"]
+        self.assertLessEqual(len(sp), routing.SERVER_MAX_POINTS)
+        self.assertGreater(len(sp), len(r["points"]), "the server's copy is the denser one")
+        cut, _ = routing._cut([tuple(p) for p in r["points"]], routing.DETAIL_M)
+        self.assertEqual(r["points"][:cut + 1], sp[:cut + 1], "both copies alike near the start")
+        short = routing.parse({"code": "Ok", "routes": [{"distance": 1e4, "duration": 600,
+                                                         "geometry": {"coordinates": [[lo, la] for la, lo in raw[:40]]}}]})
+        self.assertNotIn("detail", short)
+        self.assertNotIn("server_points", short)
+
+
+class ContinuationTest(unittest.TestCase):
+    """A long route continued along its own line (the GPS's refresh: no router request) and its line for the map's view
+    (routing.Continuation, 2026-12-05)."""
+
+    def setUp(self):
+        raw = _winding(12000)                               # ~3,000 km
+        self.full = [list(p) for p in routing.simplify(raw)]
+        # (the legs split at the stop, full[3000], in the router's metres: a leg boundary elsewhere made "past the
+        # stop" and "its leg dropped" disagree)
+        probe = routing.Continuation(7, self.full, 3.0e6, 1.2e5, None, None, self.full[-1], [], False)
+        at_stop = float(probe.s[3000] * probe.scale)
+        legs = [[at_stop, 1.2e5 * at_stop / 3.0e6], [3.0e6 - at_stop, 1.2e5 * (3.0e6 - at_stop) / 3.0e6]]
+        steps = [{"type": "depart", "offset": 0.0, "leg": 1}, {"type": "turn", "offset": 2.0e6, "leg": 2}]
+        self.c = routing.Continuation(7, self.full, 3.0e6, 1.2e5, steps, legs, self.full[-1], [self.full[3000]], False)
+
+    def test_rest_from_the_car(self):
+        c, k = self.c, 2000
+        r = c.rest(self.full[k][0] + 0.0001, self.full[k][1])        # (~11 m off the line)
+        self.assertIsNotNone(r)
+        self.assertIn(c.pos, (k - 1, k), "its place on the line")
+        self.assertLessEqual(len(r["points"]), routing.MAX_POINTS)
+        self.assertGreaterEqual(r["detail"], routing.DETAIL_M, "the next stretch at full detail")
+        self.assertEqual(r["full_points"][-1], [round(v, 6) for v in self.full[-1]])
+        self.assertLess(r["dist"], 3.0e6)
+        self.assertEqual(r["steps"][0]["type"], "turn")
+        self.assertEqual(r["steps"][0]["leg"], 2, "no leg passed yet")
+        self.assertEqual(len(r["legs"]), 2)
+        self.assertLess(r["legs"][0][0], 1.5e6)
+        # past the stop: its leg dropped, the steps' legs counted from here
+        far = c.rest(*self.full[3500])
+        self.assertNotIn("legs", far, "one leg left")
+        self.assertEqual(far["steps"][0]["leg"], 1)
+        # off the line: the router is asked
+        self.assertIsNone(c.rest(self.full[k][0] + 0.01, self.full[k][1]))
+
+    def test_matches(self):
+        c, dest, stop = self.c, self.full[-1], self.full[3000]
+        self.assertTrue(c.matches(dest[0], dest[1], [stop], False))
+        self.assertTrue(c.matches(dest[0], dest[1], [], False), "the stop passed (the mod drops it)")
+        self.assertFalse(c.matches(dest[0], dest[1], [stop], True), "the highway choice changed")
+        self.assertFalse(c.matches(dest[0] + 0.1, dest[1], [stop], False), "another destination")
+        self.assertFalse(c.matches(dest[0], dest[1], [self.full[10]], False), "another stop")
+
+    def test_view(self):
+        c = self.c
+        lat, lon = self.full[1500]
+        pieces = c.view(lat - 0.2, lon - 0.3, lat + 0.2, lon + 0.3, 2.0)
+        self.assertTrue(pieces)
+        for p in pieces:
+            s = [q[2] for q in p]
+            self.assertEqual(s, sorted(s), "along the route")
+            self.assertTrue(all(len(q) == 3 for q in p))
+        whole = c.view(-80, -170, 80, 170, 5000.0)          # the whole route, zoomed out: simplified for it
+        self.assertLessEqual(sum(len(p) for p in whole), routing.VIEW_MAX_POINTS)
+        self.assertLess(sum(len(p) for p in whole), len(self.full) / 4)
+        self.assertEqual(c.view(10, 10, 11, 11, 1.0), [], "the route not in view")
 
 
 if __name__ == "__main__":

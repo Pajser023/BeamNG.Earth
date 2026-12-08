@@ -12,6 +12,7 @@ import math
 import urllib.parse
 import dmath
 import dnp
+import numpy as np
 
 import netfetch
 
@@ -34,6 +35,19 @@ MAX_VIA = 10
 OSRM_MAX_BYTES = 16 * 1024 * 1024
 SIMPLIFY_M = 4.0
 MAX_POINTS = 6000
+# A route too long for MAX_POINTS at SIMPLIFY_M: only the far part is made coarser. One tolerance for the whole route
+# (as before) left a 10,000 km route's line up to a few hundred metres off the road right in front of the car: the
+# GPS (gps.lua ON_GRAPH_M 25 m) found none of it on the road and drew its arrows across the fields, autodrive held,
+# and the server's prediction along the route (ROUTE_NEAR_M 40 m, reach.py ROUTE_M 20 m) took the car as off it.
+# The first DETAIL_M stay at SIMPLIFY_M; the mod plans again before it drives past them ("detail" in the answer).
+DETAIL_M = 150_000.0
+DETAIL_MIN_M = 5_000.0          # (a full-detail part this short at least, however dense the route)
+DETAIL_SHARE = 0.75             # (the full-detail part takes at most this share of the points)
+# The server's own copy of the route (prediction along it, Download along the GPS route, Pre-cache route) is never
+# sent to the mod: full detail as far as "Download along the GPS route: route" reaches (earthd ROUTE_WHOLE_MAX_M), the
+# rest coarser within SERVER_MAX_POINTS
+SERVER_DETAIL_M = 500_000.0
+SERVER_MAX_POINTS = 20_000
 ATTRIBUTION = "Routing: OSRM (FOSSGIS), data (c) OpenStreetMap contributors (ODbL)"
 
 
@@ -103,6 +117,183 @@ def simplify(points, tol_m=SIMPLIFY_M):
             keep[bi] = True
             stack += [(a, bi), (bi, b)]
     return [p for p, k in zip(points, keep) if k]
+
+
+def _cut(points, limit_m):
+    """(i, s): the first vertex of points [(lat, lon)] at least limit_m along the route and its distance along it, or
+    the last vertex and the route's length when it is shorter. Each segment measured at its own latitude (a long
+    route's lengths at the start's latitude only would drift). Pure."""
+    m = 111320.0
+    continuous = _unwrap(points)
+    s = 0.0
+    for i in range(1, len(points)):
+        (la0, lo0), (la1, lo1) = continuous[i - 1], continuous[i]
+        s += math.hypot((lo1 - lo0) * m * dmath.cos(math.radians((la0 + la1) / 2)), (la1 - la0) * m)
+        if s >= limit_m:
+            return i, s
+    return len(points) - 1, s
+
+
+def detailed(points, detail_m=DETAIL_M, max_points=MAX_POINTS):
+    """(points, detail): points [(lat, lon)] (already simplified at SIMPLIFY_M) within max_points, the first detail_m
+    of them as they are and only the rest coarser (its tolerance doubled until the whole fits), and detail: the metres
+    kept at full detail, or None when the route fits as it is (the very same list then). A route so dense that its
+    first detail_m would take over DETAIL_SHARE of the points keeps a shorter stretch (halved, DETAIL_MIN_M at least).
+    Pure."""
+    if len(points) <= max_points:
+        return points, None
+    while True:
+        cut, head_m = _cut(points, detail_m)
+        if cut + 1 <= max_points * DETAIL_SHARE or detail_m <= DETAIL_MIN_M:
+            break
+        detail_m = max(DETAIL_MIN_M, detail_m / 2)
+    head, tail = points[:cut + 1], points[cut:]        # (the cut vertex in both: the line stays joined)
+    tol = SIMPLIFY_M
+    while len(head) + len(tail) - 1 > max_points and len(tail) > 2:
+        tol *= 2
+        tail = simplify(tail, tol)                      # (the coarser tail from the coarse one: cheap, as before)
+    return head + tail[1:], head_m
+
+
+# A long route continued along its own line (Continuation): when the mod plans again toward the same destination (its
+# refresh before the full-detail stretch ends, gps.lua M.refine) and the car is on the route, the rest of the route is
+# cut from the full-detail copy kept here instead of asking the router again: no request to fail or be rate limited
+# while the car drives toward the simplified part (2026-12-05: "autodrive drives off at jagged parts"), the same road.
+CONT_NEAR_M = 60.0              # the car this near the route's line: on it
+CONT_AHEAD_M = 400_000.0        # its place looked for this far past the last one found (a route passing a place twice)
+CONT_BACK = 50                  # (and this many points behind it)
+# The map's view of a long route (detail_view): its full-detail line inside the view, simplified to the view's metres
+# per pixel (a line as sharp as the zoom shows, as web maps draw routes) and at most VIEW_MAX_POINTS
+VIEW_MAX_POINTS = 30_000
+VIEW_TOL_PER_PX = 0.5           # (the simplification: half a screen pixel)
+
+
+class Continuation:
+    """A long route kept whole (its full-detail points [[lat, lon]...], the router's dist and dur, steps, legs) with
+    what it was planned toward (dest, via, avoid): rest() cuts the rest of it from where the car is, view() its line
+    inside a box. Numpy (dnp) over the points: ~100k for 10,000 km."""
+
+    def __init__(self, rid, full, dist, dur, steps, legs, dest, via, avoid):
+        self.id = rid
+        self.lat = np.array([float(p[0]) for p in full])
+        self.lon = np.array([float(p[1]) for p in full])
+        m = 111320.0
+        lon = np.degrees(np.unwrap(np.radians(self.lon)))
+        dx = np.diff(lon) * m * dnp.cos(np.radians((self.lat[1:] + self.lat[:-1]) / 2))
+        dy = np.diff(self.lat) * m
+        self.s = np.concatenate([[0.0], np.cumsum(dnp.hypot(dx, dy))])
+        self.dist, self.dur = float(dist or 0.0), float(dur or 0.0)
+        self.scale = self.dist / self.s[-1] if self.s[-1] > 0 and self.dist > 0 else 1.0    # router m per line m
+        self.steps, self.legs = steps, legs
+        self.dest = (round(float(dest[0]), 5), round(float(dest[1]), 5))
+        self.via = [(round(float(a), 5), round(float(b), 5)) for a, b in via]
+        self.avoid = bool(avoid)
+        self.pos = 0
+
+    def matches(self, lat1, lon1, via, avoid):
+        """Planned toward the same destination, through the same stops still ahead (the mod drops those passed),
+        with the same highway choice?"""
+        via = [(round(float(a), 5), round(float(b), 5)) for a, b in via]
+        return ((round(float(lat1), 5), round(float(lon1), 5)) == self.dest and bool(avoid) == self.avoid
+                and len(via) <= len(self.via) and (not via or self.via[-len(via):] == via))
+
+    def locate(self, lat0, lon0):
+        """(k, t, d): the car's place on the line (segment k, t along it) and its distance from it (m), searched from a
+        little behind the last place found to CONT_AHEAD_M past it, then (not on it there: a car moved on) all the
+        rest of the line; None when the line has no segment."""
+        n = len(self.lat)
+        if n < 2:
+            return None
+        i0 = max(0, self.pos - CONT_BACK)
+        i1 = int(np.searchsorted(self.s, self.s[self.pos] + CONT_AHEAD_M)) + 1
+        near = self._nearest(lat0, lon0, i0, min(n - 1, max(i1, i0 + 1)))
+        if near[2] <= CONT_NEAR_M or i1 >= n - 1:
+            return near
+        rest = self._nearest(lat0, lon0, i0, n - 1)
+        return rest if rest[2] < near[2] else near
+
+    def _nearest(self, lat0, lon0, i0, i1):
+        m = 111320.0
+        c = dmath.cos(math.radians(lat0))
+        x = ((self.lon[i0:i1 + 1] - lon0 + 540.0) % 360.0 - 180.0) * m * c
+        y = (self.lat[i0:i1 + 1] - lat0) * m
+        ax, ay, bx, by = x[:-1], y[:-1], x[1:], y[1:]
+        dx, dy = bx - ax, by - ay
+        l2 = dx * dx + dy * dy
+        t = np.clip(-(ax * dx + ay * dy) / np.where(l2 > 0, l2, 1.0), 0.0, 1.0)
+        d = dnp.hypot(ax + t * dx, ay + t * dy)
+        j = int(np.argmin(d))
+        return i0 + j, float(t[j]), float(d[j])
+
+    def rest(self, lat0, lon0):
+        """parse()'s answer for the rest of the route from the car (lat0, lon0) on: its points (full detail first,
+        detailed()), dist and dur (the router's, by the share left), the steps and legs still ahead with their offsets
+        from here; None when the car is not on the line (CONT_NEAR_M): the router is asked then."""
+        at = self.locate(lat0, lon0)
+        if at is None or at[2] > CONT_NEAR_M:
+            return None
+        k, t, _ = at
+        self.pos = k
+        lat = float(self.lat[k] + t * (self.lat[k + 1] - self.lat[k]))
+        lon = float(self.lon[k] + t * (self.lon[k + 1] - self.lon[k]))
+        full = [(lat, lon)] + list(zip(self.lat[k + 1:].tolist(), self.lon[k + 1:].tolist()))
+        s_car = float(self.s[k] + t * (self.s[k + 1] - self.s[k]))
+        left = max(0.0, float(self.s[-1]) - s_car)
+        off = s_car * self.scale                        # (the router's metres: steps' and legs' offsets)
+        out = {"dist": round(left * self.scale, 1),
+               "dur": round(self.dur * (left / float(self.s[-1])) if self.s[-1] > 0 else 0.0, 1)}
+        pts, detail = detailed(full)
+        out["points"] = [[round(a, 6), round(b, 6)] for a, b in pts]
+        if detail is not None:
+            out["detail"] = round(detail, 1)
+            server, _ = detailed(full, SERVER_DETAIL_M, SERVER_MAX_POINTS)
+            out["server_points"] = [[round(a, 6), round(b, 6)] for a, b in server]
+            out["full_points"] = [[round(a, 6), round(b, 6)] for a, b in full]
+        dropped = 0
+        if self.legs:
+            legs, end = [], 0.0
+            for dist, dur in self.legs:
+                start, end = end, end + float(dist)
+                if end <= off:
+                    dropped += 1
+                    continue
+                if start < off:         # (the leg the car is on: what is left of it)
+                    share = (end - off) / float(dist) if dist else 0.0
+                    dist, dur = end - off, float(dur) * share
+                legs.append([round(float(dist), 1), round(float(dur), 1)])
+            if len(legs) > 1:
+                out["legs"] = legs
+        if self.steps is not None:
+            out["steps"] = [dict(st, offset=round(float(st["offset"]) - off, 1), leg=max(1, int(st["leg"]) - dropped))
+                            for st in self.steps if float(st["offset"]) >= off - 1.0]
+        return out
+
+    def view(self, south, west, north, east, mpp):
+        """The route's line inside the box (a margin of a tenth around it), in pieces where it leaves and comes back:
+        [[[lat, lon, s_m], ...], ...] (s: metres along the route, the map's done / ahead split), each simplified to
+        VIEW_TOL_PER_PX of mpp (metres per screen pixel; SIMPLIFY_M at least) and VIEW_MAX_POINTS in all."""
+        if len(self.lat) < 2:
+            return []
+        my, mx = (north - south) * 0.1, (east - west) * 0.1
+        inside = ((self.lat >= south - my) & (self.lat <= north + my)
+                  & (self.lon >= west - mx) & (self.lon <= east + mx))
+        if not inside.any():
+            return []
+        # each run of points inside with one point either side (the line crosses the box's edge)
+        edge = np.diff(np.concatenate([[0], inside.view(np.int8), [0]]))
+        starts, ends = np.flatnonzero(edge == 1), np.flatnonzero(edge == -1)
+        runs = [(max(0, int(a) - 1), min(len(self.lat), int(b) + 1)) for a, b in zip(starts, ends)]
+        tol = max(SIMPLIFY_M, VIEW_TOL_PER_PX * float(mpp))
+        while True:
+            pieces = []
+            for a, b in runs:
+                pts = list(zip(self.lat[a:b].tolist(), self.lon[a:b].tolist(), self.s[a:b].tolist()))
+                kept = simplify([(p[0], p[1]) for p in pts], tol) if len(pts) > 2 else [(p[0], p[1]) for p in pts]
+                keep = set(kept)
+                pieces.append([[round(la, 6), round(lo, 6), round(s, 1)] for la, lo, s in pts if (la, lo) in keep])
+            if sum(len(p) for p in pieces) <= VIEW_MAX_POINTS or tol > 1e6:
+                return pieces
+            tol *= 2
 
 
 def resample(points, max_points=120, min_step_m=50.0):
@@ -202,19 +393,25 @@ def _steps(legs):
 
 
 def parse(data):
-    """{points: [[lat, lon], ...], dist (m), dur (s)} of an OSRM route response, or raises ValueError. Pure."""
+    """{points: [[lat, lon], ...], dist (m), dur (s)} of an OSRM route response, or raises ValueError. Pure.
+    A route too long for MAX_POINTS (detailed): "detail" (m), how far its points stay at full detail (the mod plans
+    again before then), "server_points", the server's own denser copy, and "full_points", the whole route at full
+    detail for pre-caching it (earthd pops both: never sent to the mod)."""
     if not isinstance(data, dict) or data.get("code") != "Ok" or not data.get("routes"):
         raise ValueError(f"no route ({(data or {}).get('code') if isinstance(data, dict) else 'bad answer'})")
     r = data["routes"][0]
     coords = r["geometry"]["coordinates"]
     pts = [(float(c[1]), float(c[0])) for c in coords]
-    pts = simplify(pts)
-    tol = SIMPLIFY_M
-    while len(pts) > MAX_POINTS:            # very long routes: coarser
-        tol *= 2
-        pts = simplify(pts, tol)
+    full = simplify(pts)
+    pts, detail = detailed(full)                        # very long routes: coarser past DETAIL_M
     out = {"points": [[round(a, 6), round(b, 6)] for a, b in pts], "dist": float(r.get("distance") or 0),
            "dur": float(r.get("duration") or 0)}
+    if detail is not None:
+        out["detail"] = round(detail, 1)
+        server, _ = detailed(full, SERVER_DETAIL_M, SERVER_MAX_POINTS)
+        out["server_points"] = [[round(a, 6), round(b, 6)] for a, b in server]
+        # (and the whole route at full detail: "Pre-cache route" downloads a corridor round it, areas.py; never sent)
+        out["full_points"] = [[round(a, 6), round(b, 6)] for a, b in full]
     legs = r.get("legs") or []
     steps = _steps(legs)
     if steps is not None:

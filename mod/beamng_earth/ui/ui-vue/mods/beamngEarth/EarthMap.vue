@@ -62,9 +62,16 @@
         </g>
         <polyline v-for="r in areaRoutes" :key="'rt' + r.id" class="area-route" :class="r.cls" :points="r.points"
                   :style="{ strokeWidth: r.px + 'px' }" />
-        <polyline v-if="routeDone" class="route-done" :points="routeDone" />
-        <polyline v-if="routeAhead" class="route-line-casing" :points="routeAhead" />
-        <polyline v-if="routeAhead" class="route-line" :points="routeAhead" />
+        <template v-if="routeDetailPaths">
+          <path v-if="routeDetailPaths.done" class="route-done" :d="routeDetailPaths.done" />
+          <path v-if="routeDetailPaths.ahead" class="route-line-casing" :d="routeDetailPaths.ahead" />
+          <path v-if="routeDetailPaths.ahead" class="route-line" :d="routeDetailPaths.ahead" />
+        </template>
+        <template v-else>
+          <polyline v-if="routeDone" class="route-done" :points="routeDone" />
+          <polyline v-if="routeAhead" class="route-line-casing" :points="routeAhead" />
+          <polyline v-if="routeAhead" class="route-line" :points="routeAhead" />
+        </template>
         <!-- route shields on the highways (over the GPS route, so its roads can be read off it) -->
         <g v-for="s in hwShields" :key="s.key" :transform="s.transform" class="hw-shield">
           <path :d="s.body" :class="s.kind === 'I' ? 'shield-i' : 'shield-us'" />
@@ -523,6 +530,12 @@
             <div class="area-bar"><span class="area-bar-fill" :class="a.state" :style="{ width: areaPct(a) + '%' }"></span></div>
           </div>
           <div class="item-btns">
+            <!-- a pre-cached route's trip (server areas.check_trip: the trip planner's, or the GPS route it was saved from) -->
+            <button v-if="a.trip && a.trip.start" class="map-btn small" :disabled="!!state.cannotGo"
+                    @click="teleportNow(a.trip.start[0], a.trip.start[1], a.name + ' (start)')"
+                    title="Teleport to where this route starts">Start</button>
+            <button v-if="a.trip && a.trip.stops && a.trip.stops.length" class="map-btn primary small" @click="driveArea(a)"
+                    title="Set the GPS to this route: its stops and its destination">Drive</button>
             <button v-if="a.state !== 'done' && areas.fast !== a.id" class="map-btn small" @click="areaCmd(a, 'fast')"
                     title="Pause the game and finish this one on every CPU core">Fast</button>
             <button v-if="a.state !== 'done'" class="map-btn small" @click="areaCmd(a, a.state === 'paused' ? 'resume' : 'pause')">
@@ -572,6 +585,7 @@ import * as mp from "./mapplants.js"
 import * as ma from "./mapaircraft.js"
 import * as sm from "./mapsearch.js"
 import * as st from "./mapstops.js"
+import * as mr from "./maproute.js"
 import layerData from "./maplayers.js"
 import { BngSelect } from "@/common/components/base"
 
@@ -1815,6 +1829,15 @@ function areaCmd(a, op) {
     setTimeout(pollAreas, 200)
   })
 }
+// "Drive" on a pre-cached route: the GPS gets its stops and its destination (its trip, server areas.check_trip:
+// [[lat, lon, name]...], the destination last) through the maps' one GPS write (sendRoute), driven as the map's stops are
+function driveArea(a) {
+  const pts = ((a.trip && a.trip.stops) || []).map(p => st.place(p[0], p[1], p[2]))
+  if (!pts.length) return
+  const dest = pts.pop()
+  if (!dest.name) dest.name = a.name
+  sendRoute(pts, dest, () => showToast(`GPS: ${a.name}`))
+}
 function deleteArea(a) {
   clearTimeout(confirmAreaTimer)
   if (confirmAreaId.value !== a.id) {
@@ -2105,17 +2128,70 @@ const routePts = ref([])
 const routeElev = ref([])            // [[distM, elevM], ...] along the route (routing.resample, dem.sample)
 let routeVersion = 0
 watch(() => state.value.gps && state.value.gps.routeVersion, v => {
-  if (!v) { routePts.value = []; routeElev.value = []; routeVersion = 0; return }
+  if (!v) { routePts.value = []; routeElev.value = []; routeVersion = 0; routeInfo.value = null; routeDetail.value = null; return }
   if (v === routeVersion) return
   engineLua("beamngEarth_settings and beamngEarth_settings.uiGpsRoute and beamngEarth_settings.uiGpsRoute() or nil", r => {
     if (!r || !r.points) return
     routeVersion = r.version
+    routeInfo.value = { id: r.id != null ? Number(r.id) : null, detail: r.detail != null ? Number(r.detail) : null,
+                        dist: Number(r.dist) || 0 }
+    routeDetail.value = null
     const pair = p => (Array.isArray(p) ? [Number(p[0]), Number(p[1])] : [Number(p["1"]), Number(p["2"])])
     routePts.value = toArray(r.points).map(pair).filter(p => isFinite(p[0]) && isFinite(p[1]))
     routeElev.value = toArray(r.elev || []).map(pair).filter(p => isFinite(p[0]) && isFinite(p[1]))
   })
 })
-watch(() => state.value.gps, g => { if (!g) { routePts.value = []; routeElev.value = []; routeVersion = 0 } })
+watch(() => state.value.gps, g => {
+  if (!g) { routePts.value = []; routeElev.value = []; routeVersion = 0; routeInfo.value = null; routeDetail.value = null }
+})
+
+// a long route's line at the view's level of detail (maproute.js; server route_detail): the GPS's own line is
+// simplified past its first stretch, so the view's part of the full-detail line is asked for and drawn instead
+const routeInfo = shallowRef(null)          // { id: the route request, detail: its full-detail metres, dist }
+const routeDetail = shallowRef(null)        // { route, box, mpp, pieces, length }
+let detailTimer = null, detailAsk = 0
+function viewDetailBox() {
+  const v = view.value
+  return mm.viewBox(v.lat, v.lon, v.z, w.value, h.value, 0)
+}
+function askRouteDetail() {
+  const info = routeInfo.value
+  if (!info || info.id == null || info.detail == null || routePts.value.length < 2) return
+  const v = view.value, box = viewDetailBox(), mpp = mr.metresPerPixel(v.lat, v.z)
+  if (mr.covers(routeDetail.value, info.id, box, mpp)) return
+  const ask = mr.requestBox(box)
+  if (!ask) return
+  const mine = ++detailAsk
+  engineLua(`beamngEarth_settings and beamngEarth_settings.uiGpsRouteDetail and beamngEarth_settings.uiGpsRouteDetail(${info.id}, ${ask.s}, ${ask.w}, ${ask.n}, ${ask.e}, ${mpp}) or nil`, r => {
+    if (!r || r.id == null || mine !== detailAsk) return
+    let tries = 0
+    const poll = () => engineLua(`beamngEarth_settings and beamngEarth_settings.uiGpsRouteDetailTake and beamngEarth_settings.uiGpsRouteDetailTake(${Number(r.id)}) or nil`, res => {
+      if (mine !== detailAsk) return
+      if (!res) { if (++tries < 60) setTimeout(poll, 150); return }
+      const cur = routeInfo.value
+      if (!cur || Number(res.route) !== cur.id) return
+      const pieces = toArray(res.pieces).map(p => toArray(p).map(q => toArray(q).map(Number)))
+        .filter(p => p.length >= 2)
+      routeDetail.value = { route: cur.id, box: ask, mpp, pieces, length: Number(res.length) || 0 }
+    })
+    poll()
+  })
+}
+watch([view, w, h, routeInfo], () => {
+  clearTimeout(detailTimer)
+  detailTimer = setTimeout(askRouteDetail, 350)
+})
+onUnmounted(() => clearTimeout(detailTimer))
+const routeDetailPaths = computed(() => {
+  const d = routeDetail.value, info = routeInfo.value
+  if (!d || !info || d.route !== info.id || !d.pieces.length) return null
+  const box = viewDetailBox()
+  if (!(box[0] >= d.box.w && box[2] <= d.box.e && box[1] >= d.box.s && box[3] <= d.box.n)) return null
+  const g = state.value.gps || {}
+  const p = state.value.player
+  const carS = mr.carAlong(d.pieces, p ? p.lat : null, p ? p.lon : null, d.length, g.remaining, info.dist)
+  return mr.paths(d.pieces, carS, screen)
+})
 
 // the elevation chart (a sparkline + fill, under the GPS box): min/max over the whole route, a marker at the
 // car's current distance along it (from the remaining distance, same as the route-ahead/done split above)
@@ -2852,6 +2928,7 @@ const fmtLatLon = mm.fmtLatLon
 .gps-download-bar { width: 60px; height: 5px; border-radius: 3px; background: rgba(255, 255, 255, 0.15); overflow: hidden; }
 .gps-download-fill { display: block; height: 100%; background: #36a3ff; transition: width 0.2s linear; }
 .map-grid polyline { fill: none; stroke-linejoin: round; stroke-linecap: round; }
+.map-grid path.route-done, .map-grid path.route-line, .map-grid path.route-line-casing { fill: none; stroke-linejoin: round; stroke-linecap: round; }
 .map-grid .route-line-casing { stroke: rgba(10, 40, 80, 0.85); stroke-width: 8; }
 .map-grid .route-line { stroke: #3aa0ff; stroke-width: 5; }
 .map-grid .route-done { stroke: rgba(200, 200, 200, 0.6); stroke-width: 4; }

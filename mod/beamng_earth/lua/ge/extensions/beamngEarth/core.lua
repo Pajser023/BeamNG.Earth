@@ -1216,6 +1216,9 @@ end
 
 local geocodeResults = {}       -- the world map's address search answers: id -> { results, error, text }
 local routeResults = {}         -- the GPS's planned routes: id -> { points, dist, dur, error }
+-- (M._routeDetail: the map's view of a long route at full detail, id -> { route, pieces, length }, the newest only; a
+-- field, not a local: this chunk is at Lua's 200 locals)
+M._routeDetail = {}
 
 -- The pooled shape slots (far tiles, road / building tiles) let go since the last pose, for this server; nil if none.
 local function slotsGoneNow()
@@ -1873,8 +1876,13 @@ local function onMessage(msg)
     end
   elseif t == 'route_result' then
     -- (legs and steps too: gps.lua reads them for the API's gpsRoute().legs / .steps; GitHub #1259)
+    -- (detail: a long route's full-detail metres, gps.lua plans again before them; server routing.detailed)
     if msg.id then routeResults[msg.id] = { points = msg.points or {}, dist = msg.dist, dur = msg.dur, error = msg.error,
-      elev = msg.elev, legs = msg.legs, steps = msg.steps, avoided = msg.avoided } end
+      elev = msg.elev, legs = msg.legs, steps = msg.steps, avoided = msg.avoided, detail = msg.detail } end
+  elseif t == 'route_detail_result' then
+    -- the map's view of a long route at full detail (server routing.Continuation.view); only the newest is kept
+    if msg.id then M._routeDetail = { [msg.id] = { route = msg.route, pieces = msg.pieces or {}, length = msg.length,
+      error = msg.error } } end
   elseif t == 'route_download' then
     -- the planned route's corridor prefetch (server routeahead.py): total/done tile+cell count, shown on the map
     gps.onRouteDownload(msg)
@@ -4202,6 +4210,18 @@ end
 function M.takeRoute(id)
   local r = routeResults[id]
   routeResults[id] = nil
+  return r
+end
+-- The map's view of the long route planned by route request routeId at full detail: its line inside s, w, n, e
+-- simplified for mpp (metres per screen pixel); the answer is route_detail_result (takeRouteDetail).
+function M.requestRouteDetail(id, routeId, s, w, n, e, mpp)
+  if not net.isConnected() then return false end
+  net.send({ type = 'route_detail', id = id, route = routeId, s = s, w = w, n = n, e = e, mpp = mpp })
+  return true
+end
+function M.takeRouteDetail(id)
+  local r = M._routeDetail[id]
+  M._routeDetail[id] = nil
   return r
 end
 function M.takeGeocode(id)
