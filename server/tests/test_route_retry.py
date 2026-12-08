@@ -223,6 +223,16 @@ class RouteRetryTest(unittest.TestCase):
         asyncio.run(earthd.Connection.route(c, dict(self.MSG, **dest)))
         self.assertEqual(len(calls), 1)
         self.assertEqual(c.route_cont.id, 2)
+        # the map's view of it: its line inside the box, at full detail, with its distances
+        asyncio.run(earthd.Connection.route_detail(c, {"id": 9, "route": 2, "s": 63.80, "w": -18.0,
+                                                       "n": 64.0, "e": -16.0, "mpp": 1.0}))
+        v = sent[-1]
+        self.assertEqual((v["type"], v["id"], v["route"]), ("route_detail_result", 9, 2))
+        self.assertTrue(v["pieces"] and all(len(p[0]) == 3 for p in v["pieces"]))
+        self.assertGreater(v["length"], 0)
+        asyncio.run(earthd.Connection.route_detail(c, {"id": 10, "route": 1, "s": 63.80, "w": -18.0,
+                                                       "n": 64.0, "e": -16.0, "mpp": 1.0}))
+        self.assertEqual(sent[-1]["pieces"], [], "an older route's view: none")
         # the car at point 100 (half way): continued, not planned
         asyncio.run(earthd.Connection.route(c, dict(self.MSG, id=3, lat0=full[100][0], lon0=full[100][1], **dest)))
         self.assertEqual(len(calls), 1, "no router request")

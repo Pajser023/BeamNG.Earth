@@ -450,8 +450,10 @@ end
 -- The planned route for the map: { version, points = {{lat, lon}...}, dist, dur, elev = {{distM, elevM}...} } or nil.
 function M.route()
   if not route then return nil end
+  -- (id: the route request that planned it, the map asks the server for its line at full detail by it; detail: its
+  -- full-detail metres, absent when all of it is: server routing.detailed)
   return { version = route.version, points = route.points, dist = route.dist, dur = route.dur, elev = route.elev,
-           legs = route.legs, steps = route.steps }
+           legs = route.legs, steps = route.steps, id = route.id, detail = route.detail }
 end
 
 local function toEnu(anchor)
@@ -1443,11 +1445,12 @@ local function step(anchor, player)
     local c = core()
     local r = c and c.takeRoute and c.takeRoute(pendingId)
     if r then
+      local rid = pendingId                -- (the request that planned it: the map's full-detail view asks by it)
       pendingId = nil
       if r.points and #r.points >= 2 and (tonumber(r.dist) or 0) >= 1 then
         routeVersion = routeVersion + 1
         route = { points = r.points, dist = r.dist, dur = r.dur, version = routeVersion, elev = r.elev, legs = r.legs,
-        avoided = r.avoided, steps = r.steps, detail = tonumber(r.detail) }
+        avoided = r.avoided, steps = r.steps, detail = tonumber(r.detail), id = rid }
         routeError, enu, routedTo, leastRemaining, routeFails = nil, nil, nil, nil, 0
         progress, progressS = 1, nil       -- (the car's place on the old route is not one on this one)
         autoForce = true

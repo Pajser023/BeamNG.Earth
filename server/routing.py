@@ -162,11 +162,16 @@ def detailed(points, detail_m=DETAIL_M, max_points=MAX_POINTS):
 CONT_NEAR_M = 60.0              # the car this near the route's line: on it
 CONT_AHEAD_M = 400_000.0        # its place looked for this far past the last one found (a route passing a place twice)
 CONT_BACK = 50                  # (and this many points behind it)
+# The map's view of a long route (detail_view): its full-detail line inside the view, simplified to the view's metres
+# per pixel (a line as sharp as the zoom shows, as web maps draw routes) and at most VIEW_MAX_POINTS
+VIEW_MAX_POINTS = 30_000
+VIEW_TOL_PER_PX = 0.5           # (the simplification: half a screen pixel)
 
 
 class Continuation:
     """A long route kept whole (its full-detail points [[lat, lon]...], the router's dist and dur, steps, legs) with
-    what it was planned toward (dest, via, avoid): rest() cuts the rest of it from where the car is. Numpy (dnp) over the points: ~100k for 10,000 km."""
+    what it was planned toward (dest, via, avoid): rest() cuts the rest of it from where the car is, view() its line
+    inside a box. Numpy (dnp) over the points: ~100k for 10,000 km."""
 
     def __init__(self, rid, full, dist, dur, steps, legs, dest, via, avoid):
         self.id = rid
@@ -262,6 +267,33 @@ class Continuation:
             out["steps"] = [dict(st, offset=round(float(st["offset"]) - off, 1), leg=max(1, int(st["leg"]) - dropped))
                             for st in self.steps if float(st["offset"]) >= off - 1.0]
         return out
+
+    def view(self, south, west, north, east, mpp):
+        """The route's line inside the box (a margin of a tenth around it), in pieces where it leaves and comes back:
+        [[[lat, lon, s_m], ...], ...] (s: metres along the route, the map's done / ahead split), each simplified to
+        VIEW_TOL_PER_PX of mpp (metres per screen pixel; SIMPLIFY_M at least) and VIEW_MAX_POINTS in all."""
+        if len(self.lat) < 2:
+            return []
+        my, mx = (north - south) * 0.1, (east - west) * 0.1
+        inside = ((self.lat >= south - my) & (self.lat <= north + my)
+                  & (self.lon >= west - mx) & (self.lon <= east + mx))
+        if not inside.any():
+            return []
+        # each run of points inside with one point either side (the line crosses the box's edge)
+        edge = np.diff(np.concatenate([[0], inside.view(np.int8), [0]]))
+        starts, ends = np.flatnonzero(edge == 1), np.flatnonzero(edge == -1)
+        runs = [(max(0, int(a) - 1), min(len(self.lat), int(b) + 1)) for a, b in zip(starts, ends)]
+        tol = max(SIMPLIFY_M, VIEW_TOL_PER_PX * float(mpp))
+        while True:
+            pieces = []
+            for a, b in runs:
+                pts = list(zip(self.lat[a:b].tolist(), self.lon[a:b].tolist(), self.s[a:b].tolist()))
+                kept = simplify([(p[0], p[1]) for p in pts], tol) if len(pts) > 2 else [(p[0], p[1]) for p in pts]
+                keep = set(kept)
+                pieces.append([[round(la, 6), round(lo, 6), round(s, 1)] for la, lo, s in pts if (la, lo) in keep])
+            if sum(len(p) for p in pieces) <= VIEW_MAX_POINTS or tol > 1e6:
+                return pieces
+            tol *= 2
 
 
 def resample(points, max_points=120, min_step_m=50.0):

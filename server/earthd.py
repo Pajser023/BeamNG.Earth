@@ -9405,7 +9405,7 @@ class Connection:
         self.route_points = []                  # the last planned route's points ([lat, lon]: a saved route's)
         self.route_dest = None                  # that route's asked destination (lat, lon): a failed re-plan toward
                                                 # it keeps route_points (the mod keeps drawing the route it has)
-        self.route_cont = None                  # a long route kept whole (routing.Continuation: the GPS's refresh)
+        self.route_cont = None                  # a long route kept whole (routing.Continuation: refresh, map's view)
         self.route_points_ver = 0               # the next_route_ver() of the route() that set route_points (pre-cache's
                                                 # estimate and its confirmation must be of one route: area_plan /
                                                 # area_add); 0: none on this connection
@@ -9550,6 +9550,24 @@ class Connection:
             self.route_cont = None
         mode = msg.get("download")
         self.route_download(version, self.route_points, mode if mode in ROUTE_DOWNLOAD_MODES else "ahead")
+
+    async def route_detail(self, msg):
+        """{"id", "route", "s", "w", "n", "e", "mpp"} -> route_detail_result {"id", "route", "pieces": [[[lat, lon,
+        s_m], ...], ...], "length"?}: the long route planned by route request "route" inside the map's view, at full detail
+        simplified for its metres per pixel (routing.Continuation.view: the map's line as sharp as its zoom, its own
+        copy being simplified past the first DETAIL_M); no pieces when that route is not the one kept here."""
+        out = {"type": "route_detail_result", "id": msg.get("id"), "route": msg.get("route"), "pieces": []}
+        cont = getattr(self, "route_cont", None)
+        try:
+            box = [float(msg[k]) for k in ("s", "w", "n", "e")]
+            mpp = max(0.01, float(msg.get("mpp") or 1.0))
+            if cont is not None and str(cont.id) == str(msg.get("route")) and box[0] < box[2] and box[1] < box[3]:
+                out["pieces"] = await asyncio.get_running_loop().run_in_executor(
+                    self.s.ui_pool, cont.view, box[0], box[1], box[2], box[3], mpp)
+                out["length"] = round(float(cont.s[-1]), 1)     # (the line's metres: the map's done / ahead split)
+        except (KeyError, TypeError, ValueError) as e:
+            out["error"] = f"{type(e).__name__}: {e}"[:200]
+        self.send(out)
 
     def _route_elevation(self, points):
         """The route's elevation profile for the map (routing.resample onto even steps, dem.sample): [[dist_m,
@@ -11112,6 +11130,8 @@ class Connection:
                                                         z=PLANT_Z)
         elif kind == "route":                   # the GPS: the whole road route (routing.py)
             self.spawn(self.route(msg))
+        elif kind == "route_detail":            # the map's view of a long route at full detail (routing.Continuation)
+            self.spawn(self.route_detail(msg))
         elif kind == "where":                   # the status bar's street, town and country (geocode.py)
             self.spawn(self.where(msg))
         elif kind == "map_labels":              # the 3D map's labels, every kind by zoom (maplabels.py)

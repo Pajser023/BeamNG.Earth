@@ -502,6 +502,17 @@
     "avoid": {"type": "bool", "optional": true, "doc": "the \"GPS: avoid highways\" setting (routing.plan avoid_highways; PR #1263)"}
    }
   },
+  "route_detail": {
+   "fields": {
+    "id": {"type": "int"},
+    "route": {"type": "int", "doc": "the route request whose long route the map shows (routing.Continuation)"},
+    "s": {"type": "num"},
+    "w": {"type": "num"},
+    "n": {"type": "num"},
+    "e": {"type": "num", "doc": "the map's view (degrees)"},
+    "mpp": {"type": "num", "doc": "its metres per screen pixel: the line simplified to half of it"}
+   }
+  },
   "where": {
    "fields": {
     "id": {"type": "int"},
@@ -814,6 +825,15 @@
     "steps": {"type": "list", "optional": true, "doc": "OSRM maneuvers (routing.parse; the API's gpsRoute().steps)"},
     "avoided": {"type": "bool", "optional": true, "doc": "with avoid: true Valhalla's route without motorways, false it has none (the normal route), absent: not reached"},
     "detail": {"type": "num", "optional": true, "doc": "a route too long for routing.MAX_POINTS at full detail: m from its start its points stay at full detail (routing.detailed); gps.lua plans again before then"}
+   }
+  },
+  "route_detail_result": {
+   "fields": {
+    "id": {"type": "int"},
+    "route": {"type": "int"},
+    "pieces": {"type": "list", "doc": "[[[lat, lon, s_m], ...], ...]: the route's line inside the view at full detail, simplified for its zoom; none when the route is not the one the server keeps"},
+    "length": {"type": "num", "optional": true, "doc": "the line's length (m): s of its end"},
+    "error": {"type": "str", "optional": true}
    }
   },
   "route_download": {

@@ -507,6 +507,7 @@ do
   answer = { points = { { 0, 0 }, { 0, 10 } }, dist = 10000, dur = 600, detail = 6000 }
   G.update(anchor, player)
   T.check(G.route() and #sent == 1, 'a long route taken, no new request at its start')
+  T.check(G.route().id == sent[1].id and G.route().detail == 6000, 'its request id and full-detail metres (the map)')
   player.x, player.lon = 3900, 3.9
   G.update(anchor, player)
   T.check(#sent == 1, 'before the stretch\'s end less REFINE_M: none')

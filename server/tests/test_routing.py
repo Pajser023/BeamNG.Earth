@@ -369,6 +369,19 @@ class ContinuationTest(unittest.TestCase):
         self.assertFalse(c.matches(dest[0] + 0.1, dest[1], [stop], False), "another destination")
         self.assertFalse(c.matches(dest[0], dest[1], [self.full[10]], False), "another stop")
 
+    def test_view(self):
+        c = self.c
+        lat, lon = self.full[1500]
+        pieces = c.view(lat - 0.2, lon - 0.3, lat + 0.2, lon + 0.3, 2.0)
+        self.assertTrue(pieces)
+        for p in pieces:
+            s = [q[2] for q in p]
+            self.assertEqual(s, sorted(s), "along the route")
+            self.assertTrue(all(len(q) == 3 for q in p))
+        whole = c.view(-80, -170, 80, 170, 5000.0)          # the whole route, zoomed out: simplified for it
+        self.assertLessEqual(sum(len(p) for p in whole), routing.VIEW_MAX_POINTS)
+        self.assertLess(sum(len(p) for p in whole), len(self.full) / 4)
+        self.assertEqual(c.view(10, 10, 11, 11, 1.0), [], "the route not in view")
 
 
 if __name__ == "__main__":
