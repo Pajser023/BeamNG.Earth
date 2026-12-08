@@ -4,6 +4,9 @@ What changed in each release of BeamNG.Earth, newest first.
 
 ## Unreleased
 
+### Added
+- **Trip planner in the browser.** Start the app with `--no-game -- --trip-planner 47620` to open a world map in your browser (this computer only): click a start, stops and a destination, see the route's size and how many days it takes to download, and download it as a pre-cached route without starting the game. It then shows in the game's list of pre-cached areas with Start and Drive. The map uses Leaflet (pinned by its integrity hash) and OpenStreetMap's tiles. Not confirmed on every system yet.
+
 ### Improved
 - **The GPS and autodrive should follow the road on very long routes.** A route too long to send in full detail (over about 6,000 points, roughly 1,000 km and up) used to be simplified everywhere, so on a cross-country trip the line could run a few hundred metres beside the road right in front of the car, the arrows went across the fields and autodrive held. Now the first 150 km stay at full detail and only the rest is simplified; the GPS plans again 30 km before that stretch ends, and the server answers that from the route it already has (no new request to the routing service). Short routes are unchanged. Not confirmed in the game yet.
 - **Pre-cache route works for whole road trips.** A saved route now has its own, larger size limit (about 19,000 square miles, or 3,900 to also build its world) instead of a box's, follows the road at full detail on long routes, and takes each place's own imagery and terrain detail along the way. The list of pre-cached areas has **Start** (teleport to where the route starts) and **Drive** (set the GPS to it, with its stops). Not confirmed in the game yet.

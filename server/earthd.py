@@ -13901,6 +13901,12 @@ async def main_async(args, restart=None):
         server.areas = areasmod.Areas(args.cache_dir, server, notify=areas_changed).start()
     except Exception as e:      # (no saved areas; never the server)
         log.warning("saved areas: %s", e)
+    if getattr(args, "trip_planner", None) is not None:     # the trip planner's page (tripplanner.py; --trip-planner)
+        try:
+            import tripplanner
+            server.trip_planner = await tripplanner.Planner(server, net, args.cache_dir, args.trip_planner).start()
+        except Exception as e:      # (a port taken, say: the server goes on without it)
+            log.warning("trip planner: %s: %s", type(e).__name__, e)
     try:            # the map's cache view: its index built in the background from the cache's keys (covermap.py)
         server.disk_cache = disk            # (net_note: a drive short of its free reserve, cache.disk_short)
         server.covermap = covermapmod.CoverMap(disk, args.cache_dir, mapdata if args.roads == "on" else None,
