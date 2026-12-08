@@ -22,6 +22,11 @@ BOX = (39.27, -76.62, 39.30, -76.58)        # ~3.4 km x 3.3 km round Baltimore's
 ROUTE = ([39.2834, 39.2900, 39.3000, 39.3076], [-76.5934, -76.6000, -76.6100, -76.6157])  # ~4 km through it
 
 
+def areasmod_trip(trip):
+    """A trip as the areas keep it (rounded, names filled: areas.check_trip)."""
+    return areas.check_trip(trip)
+
+
 class StubDem:
     def __init__(self):
         self.have, self.got = set(), []
@@ -307,6 +312,42 @@ class AreasTest(unittest.TestCase):
             if not ok:
                 self.assertIn("disk", why)
 
+    def test_a_routes_trip_is_kept_and_sent(self):
+        # a saved route keeps its trip (where it starts, its stops, the destination: the in-game map's Start / Drive,
+        # the trip planner's), across a restart; a bad one is dropped, a box never has one
+        lats, lons = list(ROUTE[0]), list(ROUTE[1])
+        trip = {"start": [lats[0], lons[0]], "stops": [[lats[2], lons[2], "Bridge"], [lats[-1], lons[-1], "Home"]]}
+        a, s = self.make(server=StubServer())
+        ok, aid = a.add_route(lats, lons, 800, name="Trip", trip=trip)
+        self.assertTrue(ok, aid)
+        ok2, aid2 = a.add_route(lats, lons, 800, name="No trip", trip={"stops": "x"})
+        self.assertTrue(ok2, aid2)
+        by = {m["id"]: m for m in a.message()["areas"]}
+        self.assertEqual(by[aid]["trip"], areasmod_trip(trip))
+        self.assertNotIn("trip", by[aid2])
+        a.close()
+        b, _ = self.make(server=s)
+        by = {m["id"]: m for m in b.message()["areas"]}
+        self.assertEqual(by[aid]["trip"], areasmod_trip(trip), "kept across a restart")
+        self.assertNotIn("trip", by[aid2])
+
+    def test_a_long_route_takes_each_places_own_zoom(self):
+        # a route spans latitudes: its imagery squares and terrain take the zoom of their own latitude (the blocks
+        # render there at), not its bounds' centre's (1 m imagery is z17 south of ~53.7 degrees, z16 north of it)
+        import imagery as imagerymod
+        lats, lons = [52.5, 53.2, 54.2, 55.0], [13.4, 13.5, 13.6, 13.7]      # ~280 km north from Berlin
+        a, _ = self.make(server=StubServer())
+        route = {"lat": lats, "lon": lons, "half": 400.0}
+        steps = a.steps(areas.route_bounds(route), route=route)
+        top = {st[4] for st in steps if st[0] == "img" and st[4] in (16, 17)}
+        self.assertEqual(top, {16, 17})
+        for st in steps:
+            if st[0] == "img" and st[4] in (16, 17):
+                self.assertEqual(st[4], imagerymod.zoom_for(areas.tile_lat(st[1], st[2], st[3]), areas.IMG_TEXEL_M))
+        # a box keeps its centre's zoom (one zoom for all its squares, as before)
+        box_steps = a.steps((53.5, 13.4, 53.9, 13.6))
+        self.assertEqual(len({st[4] for st in box_steps if st[0] == "img"}), len(areas.IMG_STEPS))
+
     def test_routes(self):
         # a corridor: the route's points and a half width; its plan walks the corridor's tiles in order along it
         lats, lons = list(ROUTE[0]), list(ROUTE[1])
@@ -315,8 +356,12 @@ class AreasTest(unittest.TestCase):
                     ([39.0, 99.0], lons, 800), ([39.0, float("nan")], lons, 800), (lats, lons, "x")):
             with self.assertRaises(ValueError, msg=bad):
                 areas.check_route(*bad)
+        # a route's corridor has its own, larger limit (a whole road trip: 2026-12-05, a 10,464 km route) than a box
+        self.assertEqual(areas.check_route([30.0, 45.0], [-100.0, -80.0], 5000)[2], 5000.0)    # ~2,400 km, 10 km wide
         with self.assertRaisesRegex(ValueError, "square miles"):
-            areas.check_route([30.0, 45.0], [-100.0, -80.0], 5000)     # ~2,400 km long, 10 km wide
+            areas.check_box(30.0, -100.0, 45.0, -80.0)
+        with self.assertRaisesRegex(ValueError, "square miles"):
+            areas.check_route([0.0, 60.0], [-100.0, -20.0], 5000)     # ~9,000 km long, 10 km wide: past ROUTE_MAX_KM2
         a, s = self.make(server=StubServer(cap=20e9, keys=["dem/mapterhorn/0.0.13/16/18823/24979.webp",
                                                            "dem/mapterhorn/0.0.13/16/1/1.webp"]), start=True)
         route = {"lat": lats, "lon": lons, "half": 800.0}
@@ -382,6 +427,10 @@ class AreasTest(unittest.TestCase):
         self.assertGreater(b.plan_route(lats, lons, 800, "world")["worldTiles"], 0)
         with mock.patch.object(areas, "MAX_WORLD_KM2", 1.0):
             self.assertIn("too large", b.plan(*BOX, mode="world")["error"])
+            # (a route's world has its own, larger limit: ROUTE_MAX_WORLD_KM2)
+            self.assertTrue(b.plan_route(lats, lons, 800, "world")["ok"])
+        with mock.patch.object(areas, "ROUTE_MAX_WORLD_KM2", 1.0):
+            self.assertIn("too large", b.plan_route(lats, lons, 800, "world")["error"])
         self.assertTrue(b.command(aid, "delete"))
         self.assertEqual(areas.pinned_world(self.tmp.name), set(), "deleted: unpinned")
 

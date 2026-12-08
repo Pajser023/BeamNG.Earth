@@ -523,6 +523,12 @@
             <div class="area-bar"><span class="area-bar-fill" :class="a.state" :style="{ width: areaPct(a) + '%' }"></span></div>
           </div>
           <div class="item-btns">
+            <!-- a pre-cached route's trip (server areas.check_trip: the trip planner's, or the GPS route it was saved from) -->
+            <button v-if="a.trip && a.trip.start" class="map-btn small" :disabled="!!state.cannotGo"
+                    @click="teleportNow(a.trip.start[0], a.trip.start[1], a.name + ' (start)')"
+                    title="Teleport to where this route starts">Start</button>
+            <button v-if="a.trip && a.trip.stops && a.trip.stops.length" class="map-btn primary small" @click="driveArea(a)"
+                    title="Set the GPS to this route: its stops and its destination">Drive</button>
             <button v-if="a.state !== 'done' && areas.fast !== a.id" class="map-btn small" @click="areaCmd(a, 'fast')"
                     title="Pause the game and finish this one on every CPU core">Fast</button>
             <button v-if="a.state !== 'done'" class="map-btn small" @click="areaCmd(a, a.state === 'paused' ? 'resume' : 'pause')">
@@ -1814,6 +1820,15 @@ function areaCmd(a, op) {
     if (!r || r.error) { areaMsg.value = (r && r.error) || "BeamNG.Earth is not loaded"; areaMsgError.value = true; return }
     setTimeout(pollAreas, 200)
   })
+}
+// "Drive" on a pre-cached route: the GPS gets its stops and its destination (its trip, server areas.check_trip:
+// [[lat, lon, name]...], the destination last) through the maps' one GPS write (sendRoute), driven as the map's stops are
+function driveArea(a) {
+  const pts = ((a.trip && a.trip.stops) || []).map(p => st.place(p[0], p[1], p[2]))
+  if (!pts.length) return
+  const dest = pts.pop()
+  if (!dest.name) dest.name = a.name
+  sendRoute(pts, dest, () => showToast(`GPS: ${a.name}`))
 }
 function deleteArea(a) {
   clearTimeout(confirmAreaTimer)

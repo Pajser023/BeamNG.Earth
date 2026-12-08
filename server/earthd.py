@@ -9405,7 +9405,10 @@ class Connection:
         self.route_points = []                  # the last planned route's points ([lat, lon]: a saved route's)
         self.route_dest = None                  # that route's asked destination (lat, lon): a failed re-plan toward
                                                 # it keeps route_points (the mod keeps drawing the route it has)
+        self.route_trip = None                  # the route's start and stops (areas.check_trip: a pre-cached route's)
         self.route_cont = None                  # a long route kept whole (routing.Continuation: the GPS's refresh)
+        self.route_full = None                  # a long route at full detail (routing.parse full_points: route_points
+                                                # past its first 500 km are coarser), for Pre-cache route (_area_route)
         self.route_points_ver = 0               # the next_route_ver() of the route() that set route_points (pre-cache's
                                                 # estimate and its confirmation must be of one route: area_plan /
                                                 # area_add); 0: none on this connection
@@ -9521,7 +9524,7 @@ class Connection:
                 log.debug("route elevation: %s: %s", type(e).__name__, e)
         # (a long route: the server's own denser copy for prediction and prefetch, routing.parse; not sent to the mod)
         server_points = out.pop("server_points", None)
-        full_points = out.pop("full_points", None)      # (the whole route at full detail: routing.Continuation's)
+        full_points = out.pop("full_points", None)      # (the whole route at full detail: Pre-cache route's, _area_route)
         log.info("route %d (%s, %s -> %s, %s): %d points, %.1f km%s%s%s%s", int(msg.get("id") or 0), msg.get("lat0"),
                  msg.get("lon0"), msg.get("lat1"), msg.get("lon1"), len(out["points"]), out["dist"] / 1000,
                  ", continued along the planned route (no routing request)" if continued else "",
@@ -9536,18 +9539,23 @@ class Connection:
             self.route_points_ver = route_ver   # (a failed re-plan keeps the points, and with them their identity)
         if "error" not in out:
             self.route_points, self.route_dest = server_points or out["points"], (float(msg["lat1"]), float(msg["lon1"]))
+            self.route_full = full_points
             # (a long route kept whole: its refresh continues along it, the map's view of it, routing.Continuation)
             self.route_cont = (routingmod.Continuation(msg.get("id"), full_points, out["dist"], out["dur"],
                                                        out.get("steps"), out.get("legs"),
                                                        (msg["lat1"], msg["lon1"]), routingmod.via_points(msg.get("via")),
                                                        msg.get("avoid") is True) if full_points else None)
+            # (where it starts and its stops: a pre-cached route keeps them, the in-game map's "Start" / "Drive" on it)
+            self.route_trip = {"start": out["points"][0] if out["points"] else [msg["lat0"], msg["lon0"]],
+                               "stops": [[p[0], p[1], ""] for p in routingmod.via_points(msg.get("via"))]
+                               + [[float(msg["lat1"]), float(msg["lon1"]), str(msg.get("name") or "")]]}
         elif not same_route_dest(self.route_dest, msg):
             # a failed plan toward a NEW destination: the mod draws no route (gps.lua setDestination dropped its
             # own), so pre-cache must see none either; a failed RE-plan of the saved destination keeps the points
             # instead (the mod keeps drawing the route it has, and "Pre-cache route" answered "no route: plan one
             # with the GPS first" while the map drew one, every rate-limited off-route re-plan having wiped them)
             self.route_points, self.route_dest = [], None
-            self.route_cont = None
+            self.route_full = self.route_trip = self.route_cont = None
         mode = msg.get("download")
         self.route_download(version, self.route_points, mode if mode in ROUTE_DOWNLOAD_MODES else "ahead")
 
@@ -10398,7 +10406,9 @@ class Connection:
         (lats, lons), or None (a box). Its identity: route_points_ver (area_plan's routeVer, area_add's to match)."""
         if msg.get("route") != "current":
             return None
-        pts = self.route_points or []
+        # (a long route's whole line at full detail when there is one: route_points' far part cuts across bends by up
+        # to a few hundred metres, and a 400 m wide corridor round it missed the road there)
+        pts = getattr(self, "route_full", None) or self.route_points or []
         return [p[0] for p in pts], [p[1] for p in pts]
 
     async def area_plan(self, msg):
@@ -10444,7 +10454,8 @@ class Connection:
             return
         if route is not None:
             ok, info = await asyncio.get_running_loop().run_in_executor(
-                None, self.s.areas.add_route, route[0], route[1], msg.get("half"), name, mode, fast)
+                None, functools.partial(self.s.areas.add_route, route[0], route[1], msg.get("half"), name, mode, fast,
+                                        trip=getattr(self, "route_trip", None)))
         else:
             ok, info = await asyncio.get_running_loop().run_in_executor(
                 None, self.s.areas.add, msg.get("s"), msg.get("w"), msg.get("n"), msg.get("e"), name, mode, fast)

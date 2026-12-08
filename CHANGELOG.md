@@ -6,6 +6,7 @@ What changed in each release of BeamNG.Earth, newest first.
 
 ### Improved
 - **The GPS and autodrive should follow the road on very long routes.** A route too long to send in full detail (over about 6,000 points, roughly 1,000 km and up) used to be simplified everywhere, so on a cross-country trip the line could run a few hundred metres beside the road right in front of the car, the arrows went across the fields and autodrive held. Now the first 150 km stay at full detail and only the rest is simplified; the GPS plans again 30 km before that stretch ends, and the server answers that from the route it already has (no new request to the routing service). Short routes are unchanged. Not confirmed in the game yet.
+- **Pre-cache route works for whole road trips.** A saved route now has its own, larger size limit (about 19,000 square miles, or 3,900 to also build its world) instead of a box's, follows the road at full detail on long routes, and takes each place's own imagery and terrain detail along the way. The list of pre-cached areas has **Start** (teleport to where the route starts) and **Drive** (set the GPS to it, with its stops). Not confirmed in the game yet.
 
 ### Fixed
 - Roads next to places with incomplete map data should stop re-sending and reloading the same road surface every couple of minutes, which could cause small hitches there.
